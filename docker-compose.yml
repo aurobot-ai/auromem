@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: auromem
+      POSTGRES_PASSWORD: changeme
+      POSTGRES_DB: auromem
+    ports:
+      - "127.0.0.1:${AUROMEM_PG_PORT:-55491}:5432"
+    volumes:
+      - auromem-data:/var/lib/postgresql/data
+volumes:
+  auromem-data:

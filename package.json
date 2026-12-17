@@ -1,0 +1,56 @@
+{
+  "name": "auromem",
+  "version": "0.1.0",
+  "description": "Team memory for LLM agents on Postgres: hybrid recall in one query, bitemporal facts, provenance, ratified laws and PII redaction. MCP server.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "auromem": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "migrations",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench": "tsx bench/recall.ts"
+  },
+  "keywords": [
+    "mcp",
+    "memory",
+    "llm",
+    "agents",
+    "postgres",
+    "pgvector",
+    "rag"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "pnpm@11.1.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aurobot-ai/auromem.git"
+  },
+  "author": "Auro (https://aurobot.ai) and Lucas Mella"
+}

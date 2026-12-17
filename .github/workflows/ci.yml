@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: auromem
+          POSTGRES_PASSWORD: changeme
+          POSTGRES_DB: auromem
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U auromem" --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      AUROMEM_TEST_DATABASE_URL: postgres://auromem:changeme@localhost:5432/auromem
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test

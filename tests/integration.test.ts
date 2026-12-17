@@ -1,0 +1,182 @@
+/**
+ * Runs against a real Postgres with pgvector: `docker compose up -d` and
+ * AUROMEM_TEST_DATABASE_URL=postgres://auromem:changeme@127.0.0.1:55491/auromem pnpm test
+ * Each run uses a fresh tenant, so it never touches other data.
+ */
+import { randomUUID } from 'node:crypto';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Consolidator } from '../src/adapters/consolidator.js';
+import type { Embedder } from '../src/adapters/embedder.js';
+import { AuroMem } from '../src/core.js';
+import type { Caller } from '../src/domain/types.js';
+import { migrate } from '../src/store/migrate.js';
+
+const url = process.env.AUROMEM_TEST_DATABASE_URL;
+const DIM = 64;
+
+/** Deterministic bag-of-words embedder: shared words → close vectors. */
+const fakeEmbedder: Embedder = {
+  dim: DIM,
+  async embed(texts) {
+    return texts.map((t) => {
+      const v = new Array(DIM).fill(0);
+      for (const w of t.toLowerCase().match(/\p{L}{3,}/gu) ?? []) {
+        let h = 0;
+        for (const ch of w) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+        v[h % DIM] += 1;
+      }
+      const n = Math.hypot(...v) || 1;
+      return v.map((x) => x / n);
+    });
+  },
+};
+
+const fakeConsolidator: Consolidator = {
+  async distill({ episodes }) {
+    return episodes.map((e) => ({ gist: `Lesson: ${e.content}`, kind: 'lesson' as const, subjects: ['notes'], supersedes: [] }));
+  },
+};
+
+describe.skipIf(!url)('auromem on postgres', () => {
+  let pool: pg.Pool;
+  let mem: AuroMem;
+  const tenant = `t-${randomUUID()}`;
+  const ana: Caller = { tenant, user: 'ana', grants: ['*'] };
+  const bob: Caller = { tenant, user: 'bob', grants: ['eng'] };
+  const eve: Caller = { tenant, user: 'eve', grants: ['sales'] };
+
+  beforeAll(async () => {
+    pool = new pg.Pool({ connectionString: url });
+    await migrate(pool, { dim: DIM, tsConfig: 'simple' });
+    mem = new AuroMem({ pool, tsConfig: 'simple', embedder: fakeEmbedder, consolidator: fakeConsolidator });
+  });
+  afterAll(async () => {
+    await pool.query('delete from am_laws where tenant = $1', [tenant]);
+    await pool.query('update am_memories set superseded_by = null where tenant = $1', [tenant]);
+    await pool.query('delete from am_memories where tenant = $1', [tenant]);
+    await pool.query('delete from am_episodes where tenant = $1', [tenant]);
+    await pool.end();
+  });
+
+  it('remembers, deduplicates and recalls with both signals', async () => {
+    const a = await mem.remember(ana, { scope: 'eng/api', gist: 'The api talks to Postgres with raw pg and no ORM', kind: 'decision' });
+    expect(a.status).toBe('created');
+    const again = await mem.remember(ana, { scope: 'eng/api', gist: 'the API talks to postgres  with raw pg and no ORM' });
+    expect(again).toMatchObject({ status: 'duplicate', id: a.id });
+    await mem.remember(ana, { scope: 'eng/web', gist: 'The landing is built with Astro and deployed as static files' });
+    const r = await mem.recall(ana, { query: 'which ORM does the api use with postgres' });
+    expect(r.memories[0]?.id).toBe(a.id);
+    expect(r.memories[0]?.matchedBy).toEqual(['lexical', 'semantic']);
+  });
+
+  it('respects grants and private visibility', async () => {
+    await mem.remember(ana, { scope: 'sales', gist: 'Quarterly pricing review happens every March' });
+    await mem.remember(bob, { scope: 'eng/api', gist: 'Bob private note about flaky integration tests', visibility: 'private' });
+    expect((await mem.recall(bob, { query: 'pricing review March' })).memories).toHaveLength(0);
+    expect((await mem.recall(eve, { query: 'pricing review March' })).memories).toHaveLength(1);
+    expect((await mem.recall(ana, { query: 'flaky integration tests' })).memories).toHaveLength(0);
+    expect((await mem.recall(bob, { query: 'flaky integration tests' })).memories).toHaveLength(1);
+    await expect(mem.remember(eve, { scope: 'eng/api', gist: 'Eve should not write here at all' })).rejects.toThrow(/no access/);
+  });
+
+  it('supersedes bitemporally, time travels and restores', async () => {
+    const old = await mem.remember(ana, { scope: 'eng/ops', gist: 'Production runs on a single Hetzner machine' });
+    const before = new Date().toISOString();
+    await new Promise((r) => setTimeout(r, 20));
+    const neu = await mem.remember(ana, { scope: 'eng/ops', gist: 'Production runs on two machines behind a load balancer', supersedes: [old.id] });
+    const now = await mem.recall(ana, { query: 'production machine', scope: 'eng/ops' });
+    expect(now.memories.map((m) => m.id)).toEqual([neu.id]);
+    const then = await mem.recall(ana, { query: 'production machine', scope: 'eng/ops', asOf: before });
+    expect(then.memories.map((m) => m.id)).toEqual([old.id]);
+    const why = await mem.explain(ana, neu.id);
+    expect(why.replaced.map((m) => m.id)).toEqual([old.id]);
+    await mem.restore(ana, old.id);
+    expect((await mem.recall(ana, { query: 'production machine', scope: 'eng/ops' })).memories.map((m) => m.id)).toEqual([old.id]);
+  });
+
+  it('redacts before storing', async () => {
+    const r = await mem.capture(ana, { scope: 'eng/api', content: 'Customer at ana@example.com reported the bug' });
+    expect(r.redacted).toEqual({ email: 1 });
+    const row = await pool.query('select content from am_episodes where id = $1', [r.id]);
+    expect(row.rows[0].content).toBe('Customer at [email] reported the bug');
+  });
+
+  it('consolidates notes with provenance', async () => {
+    const n = await mem.capture(ana, { scope: 'eng/ci', content: 'flaky e2e tests were caused by a shared database between workers' });
+    const out = await mem.consolidate(ana, 'eng/ci');
+    expect(out).toMatchObject({ notes: 1, created: 1 });
+    const hit = (await mem.recall(ana, { query: 'flaky e2e shared database', scope: 'eng/ci' })).memories[0]!;
+    expect((await mem.explain(ana, hit.id)).sources.map((s) => s.id)).toEqual([n.id]);
+  });
+
+  it('laws need a second person and govern descendant scopes', async () => {
+    const law = await mem.proposeLaw(bob, { scope: 'eng', statement: 'Never commit directly to main, always through a pull request' });
+    await expect(mem.decideLaw(bob, law.id, 'ratified')).rejects.toThrow(/someone other/);
+    await mem.decideLaw(ana, law.id, 'ratified');
+    const r = await mem.recall(bob, { query: 'can I commit to main', scope: 'eng/api' });
+    expect(r.laws.map((l) => l.id)).toEqual([law.id]);
+    expect((await mem.recall(eve, { query: 'commit to main' })).laws).toHaveLength(0);
+  });
+
+  it('reinforces once per hour and maps scopes', async () => {
+    const m = await mem.remember(ana, { scope: 'eng/web', gist: 'Images on the landing are served as webp' });
+    await pool.query("update am_memories set salience_at = now() - interval '2 hours' where id = $1", [m.id]);
+    expect(await mem.reinforce(ana, [m.id])).toBe(1);
+    expect(await mem.reinforce(ana, [m.id])).toBe(0);
+    const map = await mem.map(ana, 'eng');
+    expect(map.find((s) => s.scope === 'eng/web')?.memories).toBe(2);
+  });
+
+  it('forgets faded memories and erases a subject', async () => {
+    const m = await mem.remember(ana, { scope: 'eng/web', gist: 'Temporary banner for the summer campaign', subjects: ['acme'] });
+    await pool.query("update am_memories set created_at = now() - interval '400 days', salience_at = now() - interval '400 days' where id = $1", [m.id]);
+    expect((await mem.forgetExpired(ana)).forgotten).toBeGreaterThanOrEqual(1);
+    await mem.capture(ana, { scope: 'sales', content: 'Call with acme went well', subjects: ['acme'] });
+    await expect(mem.eraseSubject(bob, 'acme')).rejects.toThrow(/\* grant/);
+    expect(await mem.eraseSubject(ana, 'acme')).toEqual({ memories: 1, notes: 1 });
+  });
+
+  describe('security', () => {
+    it('cannot supersede, reinforce or restore memories outside your grants', async () => {
+      const shared = await mem.remember(ana, { scope: 'eng/sec', gist: 'Tenant wide note readable by sales too', visibility: 'tenant' });
+      expect((await mem.recall(eve, { query: 'tenant wide note readable' })).memories.map((m) => m.id)).toContain(shared.id);
+      await expect(mem.remember(eve, { scope: 'sales', gist: 'Sales tries to close an eng memory', supersedes: [shared.id] })).rejects.toThrow(/out of reach/);
+      expect(await mem.reinforce(eve, [shared.id])).toBe(0);
+      const v1 = await mem.remember(eve, { scope: 'sales', gist: 'Sales fact version one', visibility: 'tenant' });
+      const v2 = await mem.remember(ana, { scope: 'eng/sec', gist: 'Eng replacement of a sales fact' });
+      await pool.query('update am_memories set valid_to = now(), superseded_by = $1 where id = $2', [v2.id, v1.id]);
+      await expect(mem.restore(eve, v1.id)).rejects.toThrow(/out of reach/);
+    });
+
+    it('consolidation never takes other people\'s private notes and keeps restrictions', async () => {
+      await mem.capture(bob, { scope: 'eng/priv', content: 'Bob private: the staging password rotates monthly', visibility: 'private' });
+      expect(await mem.consolidate(ana, 'eng/priv')).toMatchObject({ notes: 0 });
+      expect(await mem.consolidate(bob, 'eng/priv')).toMatchObject({ notes: 1, created: 1 });
+      expect((await mem.recall(ana, { query: 'staging password rotates', scope: 'eng/priv' })).memories).toHaveLength(0);
+      expect((await mem.recall(bob, { query: 'staging password rotates', scope: 'eng/priv' })).memories).toHaveLength(1);
+    });
+
+    it('a duplicate of someone else\'s private memory is a new memory, not a leak', async () => {
+      const mine = await mem.remember(ana, { scope: 'eng/dup', gist: 'Ana private thought about the roadmap', visibility: 'private' });
+      const his = await mem.remember(bob, { scope: 'eng/dup', gist: 'Ana private thought about the roadmap' });
+      expect(his.status).toBe('created');
+      expect(his.id).not.toBe(mine.id);
+    });
+
+    it('map hides subjects of private memories and ungranted scopes', async () => {
+      await mem.remember(ana, { scope: 'eng/map', gist: 'Secret project codename memo', subjects: ['codename-x'], visibility: 'private' });
+      await mem.remember(ana, { scope: 'eng/map', gist: 'Public engineering memo for map', subjects: ['public'] });
+      const bobMap = await mem.map(bob, 'eng/map');
+      expect(bobMap[0]?.subjects).toEqual(['public']);
+    });
+
+    it('redacts subjects and queries, and checks law evidence', async () => {
+      const r = await mem.remember(ana, { scope: 'eng/red', gist: 'Connection string lives in the vault', subjects: ['ops@example.com'] });
+      expect((await mem.explain(ana, r.id)).memory.subjects).toEqual(['[email]']);
+      const priv = await mem.remember(ana, { scope: 'eng/red', gist: 'Private evidence memory of ana', visibility: 'private' });
+      await expect(mem.proposeLaw(bob, { scope: 'eng', statement: 'A law citing a memory bob cannot see', evidence: [priv.id] })).rejects.toThrow(/out of reach/);
+    });
+  });
+});
+

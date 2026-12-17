@@ -1,0 +1,10 @@
+export { AuroMem, NotFoundError } from './core.js';
+export type { AuroMemOptions, RecallInput, RememberInput, RememberResult } from './core.js';
+export { httpEmbedder, type Embedder } from './adapters/embedder.js';
+export { httpConsolidator, type Consolidator } from './adapters/consolidator.js';
+export { migrate } from './store/migrate.js';
+export { redact } from './domain/redaction.js';
+export { ScopeError } from './domain/scope.js';
+export { buildServer } from './mcp/server.js';
+export { openMemory, readConfig } from './config.js';
+export type * from './domain/types.js';
