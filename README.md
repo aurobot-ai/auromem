@@ -3,7 +3,7 @@
 **Team memory for LLM agents, on the Postgres you already run.**
 One MCP server gives Claude Code, Cursor, Codex, Copilot or any other MCP client a shared, permissioned memory for a whole team. It is built for speed, it keeps history and it forgets on purpose.
 
-Built by [Auro](https://aurobot.ai) and Lucas Mella. It is the open-source core of the memory Auro's agents use in production, and a team-oriented sibling of [misMEM](https://github.com/lucasmella-stack/misMEM).
+Built by [Auro](https://aurobot.ai) and Lucas Mella. It grew out of the memory Auro's agents use in production, rebuilt as a standalone project, and is a team-oriented sibling of [misMEM](https://github.com/lucasmella-stack/misMEM).
 
 ## What it does that other memories don't
 
