@@ -1,0 +1,22 @@
+name: A case where the memory fails
+description: auromem did not find something, returned something outdated or missed a change
+labels: [memory-case]
+body:
+  - type: markdown
+    attributes:
+      value: Invent the data. Do not paste real names, customers or secrets. For a leak between people, use the private form in SECURITY.md instead.
+  - type: textarea
+    id: memories
+    attributes: { label: Memories, description: "What was stored: text, scope and who wrote it" }
+    validations: { required: true }
+  - type: textarea
+    id: question
+    attributes: { label: Question, description: Who asks and what }
+    validations: { required: true }
+  - type: textarea
+    id: result
+    attributes: { label: What came back and what should have }
+    validations: { required: true }
+  - type: input
+    id: model
+    attributes: { label: Embedding model, placeholder: "local (multilingual-e5-small), words only…" }
