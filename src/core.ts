@@ -3,19 +3,23 @@ import type pg from 'pg';
 import type { Consolidator } from './adapters/consolidator.js';
 import { type Embedder, toPgVector } from './adapters/embedder.js';
 import { packToBudget } from './domain/budget.js';
+import { BM25_B, BM25_K1, COMMON_WORD, MIN_SELECTIVE } from './domain/bm25.js';
 import { redact } from './domain/redaction.js';
 import { rrfScore } from './domain/rrf.js';
 import { HALF_LIFE_DAYS, REINFORCE_BOOST, REINFORCE_COOLDOWN_MS } from './domain/salience.js';
 import { assertAccess, assertScope, ScopeError } from './domain/scope.js';
 import type { Caller, Hit, Law, Memory, MemoryKind, Visibility } from './domain/types.js';
 
-/** Cosine distance under which a new memory is the same idea as a live one. */
-const NEAR_DUPLICATE = 0.06;
+/**
+ * Memories closer than this are shown to the writer as possibly the same or a changed fact. They
+ * are never merged on their own: "deploys on Tuesday" and "deploys on Thursday" are closer to each
+ * other than most paraphrases, so distance cannot tell a repeated idea from a changed one.
+ */
+const SIMILAR_DISTANCE = 0.2;
+const SIMILAR_MAX = 3;
 const CANDIDATES = 40;
-/** The OR lexical query only runs when the AND one finds fewer hits than this. */
-const OR_FALLBACK_BELOW = 5;
-/** Default cosine distance above which a semantic neighbour is noise, not a match. Model dependent. */
-const MAX_DISTANCE = 0.55;
+/** Used when the embedder does not bring its own `maxDistance`. */
+const MAX_DISTANCE = 0.75;
 const FORGET_BELOW = 0.05;
 const FORGET_GRACE_DAYS = 30;
 
@@ -28,7 +32,7 @@ export interface AuroMemOptions {
   consolidator?: Consolidator;
   /** A law needs someone other than its proposer to ratify it. */
   allowSelfRatify?: boolean;
-  /** Cosine distance cut-off for semantic matches (default 0.55; tune per embedding model). */
+  /** Cosine distance cut-off for semantic matches. Defaults to the embedder's own, else 0.75. */
   maxDistance?: number;
 }
 
@@ -41,6 +45,8 @@ export interface RecallInput {
   /** Context budget in tokens; hits are packed until it is spent. */
   budgetTokens?: number;
   limit?: number;
+  /** Which signals to use. `hybrid` (default) is the right one outside of experiments. */
+  mode?: 'hybrid' | 'lexical' | 'semantic';
 }
 
 export interface RememberInput {
@@ -53,12 +59,33 @@ export interface RememberInput {
   sourceEpisodes?: string[];
 }
 
-export type RememberResult = { status: 'created' | 'duplicate' | 'merged'; id: string; redacted: Record<string, number> };
+export interface SimilarMemory {
+  id: string;
+  gist: string;
+  distance: number;
+}
+
+export interface RememberResult {
+  status: 'created' | 'duplicate';
+  id: string;
+  redacted: Record<string, number>;
+  /** Live memories so close to this one that it may repeat or contradict them. */
+  similar: SimilarMemory[];
+}
 
 const EFF_SALIENCE = `(m.salience * power(0.5, greatest(0, extract(epoch from now() - m.salience_at)) / 86400 / ${HALF_LIFE_DAYS}))`;
 
+/** Everything but the vector and the tsvector, which are large and nobody reads. */
+const COLUMNS = ['id', 'scope', 'kind', 'gist', 'subjects', 'visibility', 'author', 'salience', 'valid_from', 'valid_to', 'superseded_by', 'source_episodes', 'created_at']
+  .map((c) => `m.${c}`)
+  .join(', ');
+
+/**
+ * Prefixes use `^@` and not `left()` on purpose: the planner can estimate it. With an opaque
+ * expression it expects almost no rows and scans the whole table instead of the HNSW index.
+ */
 const GRANTED = `('*' = any($3::text[])
-       or exists (select 1 from unnest($3::text[]) g where m.scope = g or left(m.scope, length(g) + 1) = g || '/'))`;
+       or exists (select 1 from unnest($3::text[]) g where m.scope = g or m.scope ^@ (g || '/')))`;
 
 /**
  * Read filter. Params: $1 tenant, $2 user, $3 grants. Tenant-wide memories are readable
@@ -87,17 +114,9 @@ function hashGist(gist: string): string {
   return createHash('sha256').update(gist.toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex');
 }
 
-function words(text: string): string[] {
-  return (text.match(/[\p{L}\p{N}]{2,}/gu) ?? []).slice(0, 24);
-}
-
-/** Words joined with OR: ts_rank_cd ranks rows matching more terms higher. */
-function orQuery(text: string): string {
-  return words(text).join(' or ');
-}
-
-function andQuery(text: string): string {
-  return words(text).join(' ');
+/** Only letters and digits reach the text search parser, so user text is never tsquery syntax. */
+function words(text: string): string {
+  return (text.match(/[\p{L}\p{N}]{2,}/gu) ?? []).slice(0, 48).join(' ');
 }
 
 function toMemory(r: Record<string, unknown>): Memory {
@@ -137,9 +156,13 @@ export class AuroMem {
     if (o.maxDistance !== undefined && !(o.maxDistance > 0 && o.maxDistance <= 2)) throw new Error('maxDistance must be in (0, 2]');
   }
 
-  private async embedOne(text: string): Promise<string | null> {
+  private get maxDistance(): number {
+    return this.o.maxDistance ?? this.o.embedder?.maxDistance ?? MAX_DISTANCE;
+  }
+
+  private async embedOne(text: string, kind: 'query' | 'document'): Promise<string | null> {
     if (!this.o.embedder) return null;
-    const [v] = await this.o.embedder.embed([text]);
+    const [v] = await this.o.embedder.embed([text], kind);
     return toPgVector(v);
   }
 
@@ -155,8 +178,9 @@ export class AuroMem {
   }
 
   /**
-   * Writes a durable memory. An identical live memory is reinforced instead of duplicated,
-   * and so is a semantic near-duplicate, which also inherits the new sources.
+   * Writes a durable memory. An identical live memory is reinforced instead of duplicated and
+   * inherits the new sources. Close but different ones come back in `similar`, so the writer can
+   * decide whether the fact changed (`supersedes`) or both hold.
    * `supersedes` closes the old facts (bitemporal: they stay readable with `asOf`).
    */
   async remember(c: Caller, input: RememberInput): Promise<RememberResult> {
@@ -164,22 +188,19 @@ export class AuroMem {
     const { text: gist, redacted } = redact(input.gist.trim());
     if (gist.length < 8) throw new Error('gist too short: write a self-contained sentence');
     const hash = hashGist(gist);
-    const vector = await this.embedOne(gist);
+    const vector = await this.embedOne(gist, 'document');
     const client = await this.o.pool.connect();
     try {
       await client.query('begin');
       await client.query('select pg_advisory_xact_lock(hashtext($1))', [`${c.tenant}:${input.scope}`]);
-      const supersedes = input.supersedes ?? [];
+      const supersedes = [...new Set(input.supersedes ?? [])];
       const visibility = input.visibility ?? 'scope';
-      // Only a memory with the same visibility (and, if private, the same author) can absorb this one:
-      // merging across them would leak a private memory's existence or hide a shared one.
-      const same = await client.query<{ id: string; exact: boolean }>(
-        `select id, content_hash = $3 exact from am_memories where tenant=$1 and scope=$2 and valid_to is null
-           and visibility = $6 and ($6 <> 'private' or author = $7)
-           and (content_hash=$3 or ($4::vector is not null and embedding is not null and embedding <=> $4::vector < ${NEAR_DUPLICATE}))
-           and not (id = any($5::uuid[]))
-         order by (content_hash=$3) desc, embedding <=> $4::vector limit 1`,
-        [c.tenant, input.scope, hash, vector, supersedes, visibility, c.user],
+      // Only a memory with the same visibility (and, if private, the same author) counts as the same one:
+      // matching across them would leak a private memory's existence or hide a shared one.
+      const same = await client.query<{ id: string }>(
+        `select id from am_memories where tenant = $1 and scope = $2 and valid_to is null and content_hash = $3
+           and visibility = $4 and ($4 <> 'private' or author = $5) and not (id = any($6::uuid[]))`,
+        [c.tenant, input.scope, hash, visibility, c.user, supersedes],
       );
       const existing = same.rows[0];
       if (existing) {
@@ -189,24 +210,26 @@ export class AuroMem {
            where m.id = $4 and ${WRITE_ACCESS}`,
           [c.tenant, c.user, c.grants, existing.id, input.sourceEpisodes ?? []],
         );
+        await this.supersede(client, c, supersedes, existing.id);
         await client.query('commit');
-        return { status: existing.exact ? 'duplicate' : 'merged', id: existing.id, redacted };
+        return { status: 'duplicate', id: existing.id, redacted, similar: [] };
       }
+      const similar = await client.query<SimilarMemory>(
+        `select m.id, m.gist, (m.embedding <=> $5::vector)::float8 distance from am_memories m
+         where $5::text is not null and m.scope = $4 and m.valid_to is null and m.embedding <=> $5::vector < $6
+           and not (m.id = any($7::uuid[])) and ${ACCESS}
+         order by m.embedding <=> $5::vector limit ${SIMILAR_MAX}`,
+        [c.tenant, c.user, c.grants, input.scope, vector, this.o.embedder?.similarDistance ?? SIMILAR_DISTANCE, supersedes],
+      );
       const ins = await client.query<{ id: string }>(
         `insert into am_memories (tenant, scope, kind, gist, subjects, visibility, author, content_hash, embedding, source_episodes)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10) returning id`,
         [c.tenant, input.scope, input.kind ?? 'fact', gist, cleanSubjects(input.subjects), visibility, c.user, hash, vector, input.sourceEpisodes ?? []],
       );
       const id = ins.rows[0]!.id;
-      if (supersedes.length) {
-        const closed = await client.query(
-          `update am_memories m set valid_to = now(), superseded_by = $4 where id = any($5::uuid[]) and valid_to is null and ${WRITE_ACCESS}`,
-          [c.tenant, c.user, c.grants, id, supersedes],
-        );
-        if (closed.rowCount !== supersedes.length) throw new NotFoundError('some superseded memories do not exist, are closed or are out of reach');
-      }
+      await this.supersede(client, c, supersedes, id);
       await client.query('commit');
-      return { status: 'created', id, redacted };
+      return { status: 'created', id, redacted, similar: similar.rows };
     } catch (err) {
       await client.query('rollback');
       throw err;
@@ -215,61 +238,74 @@ export class AuroMem {
     }
   }
 
+  private async supersede(client: pg.PoolClient, c: Caller, ids: string[], by: string): Promise<void> {
+    if (ids.length === 0) return;
+    const closed = await client.query(
+      `update am_memories m set valid_to = now(), superseded_by = $4 where id = any($5::uuid[]) and valid_to is null and ${WRITE_ACCESS}`,
+      [c.tenant, c.user, c.grants, by, ids],
+    );
+    if (closed.rowCount !== ids.length) throw new NotFoundError('some superseded memories do not exist, are closed or are out of reach');
+  }
+
   /**
-   * Hybrid recall in one round trip per layer: lexical (OR tsquery, ts_rank_cd) and semantic
-   * (HNSW cosine) candidate lists are fused with RRF, salience only breaks ties. Ratified laws
-   * come first, as a separate list. Optional time travel with `asOf`.
+   * Hybrid recall in one round trip per layer: lexical (BM25 weights) and semantic (HNSW cosine)
+   * candidate lists are fused with RRF, salience only breaks ties. Ratified laws come as a
+   * separate list. Optional time travel with `asOf`.
    */
   async recall(c: Caller, input: RecallInput): Promise<{ laws: Hit[]; memories: Hit[] }> {
     if (input.scope) assertScope(input.scope);
+    const mode = input.mode ?? 'hybrid';
     // The query leaves for the embedder, so it is redacted like stored text.
-    const vector = input.query.trim() ? await this.embedOne(redact(input.query).text) : null;
-    const q = orQuery(input.query);
+    const vector = input.query.trim() && mode !== 'lexical' ? await this.embedOne(redact(input.query).text, 'query') : null;
+    const q = mode === 'semantic' ? '' : words(input.query);
     const ts = this.o.tsConfig;
-    const maxDistance = this.o.maxDistance ?? MAX_DISTANCE;
+    const maxDistance = this.maxDistance;
     const filter = `${ACCESS}
-      and ($6::text is null or m.scope = $6 or left(m.scope, length($6) + 1) = $6 || '/')
+      and ($6::text is null or m.scope = $6 or m.scope ^@ ($6 || '/'))
       and m.valid_from <= coalesce($7::timestamptz, now())
       and (m.valid_to is null or m.valid_to > coalesce($7::timestamptz, now()))
       and ($8::text[] is null or m.subjects && $8::text[])`;
     const sql = `
-      -- Strict AND first: selective and served by the GIN index. Only when it finds too little
-      -- does the OR query run (a one-time filter, so Postgres skips it otherwise).
-      with lex_and as (
-        select m.id, ts_rank_cd(m.tsv, websearch_to_tsquery('${ts}', $9)) rank from am_memories m
-        where $9 <> '' and m.tsv @@ websearch_to_tsquery('${ts}', $9) and ${filter}
-        order by rank desc limit ${CANDIDATES}),
-      lex_or as (
-        select m.id, ts_rank_cd(m.tsv, websearch_to_tsquery('${ts}', $4)) rank from am_memories m
-        where (select count(*) from lex_and) < ${OR_FALLBACK_BELOW} and $4 <> ''
-          and m.tsv @@ websearch_to_tsquery('${ts}', $4) and ${filter}
-          and m.id not in (select id from lex_and)
-        order by rank desc limit ${CANDIDATES}),
+      with freqs as (
+        select f.lexeme, f.freq from pg_stats s,
+          unnest(s.most_common_elems::text::text[], s.most_common_elem_freqs) f(lexeme, freq)
+        where s.schemaname = any(current_schemas(false)) and s.tablename = 'am_memories' and s.attname = 'tsv' and f.lexeme is not null),
+      terms as materialized (
+        select l lexeme, quote_literal(l)::tsquery q, coalesce(freqs.freq, 0) freq,
+          ln(1 + (1 - coalesce(freqs.freq, 0) + 0.0005) / (coalesce(freqs.freq, 0) + 0.0005)) idf,
+          row_number() over (order by coalesce(freqs.freq, 0), l) rarity
+        from unnest(tsvector_to_array(to_tsvector('${ts}', $4))) l left join freqs on freqs.lexeme = l),
+      selective as materialized (
+        select string_agg(quote_literal(lexeme), ' | ')::tsquery q from terms where freq <= ${COMMON_WORD} or rarity <= ${MIN_SELECTIVE}),
+      found as materialized (
+        select m.id, m.tsv, length(m.tsv) len from am_memories m where m.tsv @@ (select q from selective) and ${filter}),
       lex as (
-        select id, row_number() over (order by strict desc, rank desc, id) r from (
-          select id, rank, 1 strict from lex_and union all select id, rank, 0 from lex_or) s),
+        select id, row_number() over (order by rank desc, id) r from (
+          select f.id, w.idf / (1 + ${BM25_K1} * (1 - ${BM25_B} + ${BM25_B} * f.len / greatest(1, avg(f.len) over ()))) rank
+          from found f cross join lateral (select sum(t.idf) idf from terms t where f.tsv @@ t.q) w
+          order by rank desc, f.id limit ${CANDIDATES}) s),
       vec as (
         select id, row_number() over (order by dist, id) r from (
           select m.id, m.embedding <=> $5::vector dist from am_memories m
           where $5::text is not null and m.embedding is not null and ${filter}
           order by m.embedding <=> $5::vector limit ${CANDIDATES}) s
         where dist < ${maxDistance})
-      select m.*, ${EFF_SALIENCE} eff, lex.r lex_rank, vec.r vec_rank
+      select ${COLUMNS}, ${EFF_SALIENCE} eff, lex.r lex_rank, vec.r vec_rank
       from am_memories m left join lex on lex.id = m.id left join vec on vec.id = m.id
       where m.id in (select id from lex union select id from vec)`;
-    const params = [c.tenant, c.user, c.grants, q, vector, input.scope ?? null, input.asOf ?? null, input.subjects?.length ? input.subjects : null, andQuery(input.query)];
+    const params = [c.tenant, c.user, c.grants, q, vector, input.scope ?? null, input.asOf ?? null, input.subjects?.length ? input.subjects : null];
     // A law of an ancestor scope also governs its descendants (`eng` rules `eng/api`).
     const lawsSql = `
-      select m.*, 1.0 eff,
+      select m.id, m.scope, m.statement, m.evidence, m.proposed_by, m.created_at, m.decided_at, 1.0 eff,
         case when $3 <> '' and m.tsv @@ websearch_to_tsquery('${ts}', $3) then 1 end lex_rank,
         case when $4::text is not null and m.embedding is not null and m.embedding <=> $4::vector < ${maxDistance} then 1 end vec_rank
       from am_laws m
       where m.tenant = $1 and m.status = 'ratified'
-        and ('*' = any($2::text[]) or exists (select 1 from unnest($2::text[]) g where m.scope = g or left(m.scope, length(g) + 1) = g || '/'
-             or left(g, length(m.scope) + 1) = m.scope || '/'))
-        and ($5::text is null or $5 = m.scope or left($5, length(m.scope) + 1) = m.scope || '/' or left(m.scope, length($5) + 1) = $5 || '/')
+        and ('*' = any($2::text[]) or exists (select 1 from unnest($2::text[]) g where m.scope = g or m.scope ^@ (g || '/')
+             or g ^@ (m.scope || '/')))
+        and ($5::text is null or $5 = m.scope or $5 ^@ (m.scope || '/') or m.scope ^@ ($5 || '/'))
         and m.created_at <= coalesce($6::timestamptz, now())`;
-    const lawParams = [c.tenant, c.grants, q, vector, input.scope ?? null, input.asOf ?? null];
+    const lawParams = [c.tenant, c.grants, q.replaceAll(' ', ' or '), vector, input.scope ?? null, input.asOf ?? null];
     const [mem, laws] = await Promise.all([this.o.pool.query(sql, params), this.o.pool.query(lawsSql, lawParams)]);
 
     const score = (r: Record<string, unknown>) => rrfScore([(r.lex_rank as number | null) ?? null, (r.vec_rank as number | null) ?? null], Number(r.eff));
@@ -316,7 +352,7 @@ export class AuroMem {
 
   /** Why do we know this? The memory, its source notes and the supersession chain both ways. */
   async explain(c: Caller, id: string) {
-    const m = await this.o.pool.query(`select m.*, ${EFF_SALIENCE} eff from am_memories m where m.id = $4 and ${ACCESS}`, [c.tenant, c.user, c.grants, id]);
+    const m = await this.o.pool.query(`select ${COLUMNS}, ${EFF_SALIENCE} eff from am_memories m where m.id = $4 and ${ACCESS}`, [c.tenant, c.user, c.grants, id]);
     const row = m.rows[0];
     if (!row) throw new NotFoundError('memory not found');
     const [episodes, before, after] = await Promise.all([
@@ -324,9 +360,9 @@ export class AuroMem {
         `select m.id, m.scope, m.content, m.created_at from am_episodes m where m.id = any($4::uuid[]) and ${ACCESS} order by m.created_at`,
         [c.tenant, c.user, c.grants, row.source_episodes],
       ),
-      this.o.pool.query(`select m.*, m.salience eff from am_memories m where m.superseded_by = $4 and ${ACCESS}`, [c.tenant, c.user, c.grants, id]),
+      this.o.pool.query(`select ${COLUMNS}, m.salience eff from am_memories m where m.superseded_by = $4 and ${ACCESS}`, [c.tenant, c.user, c.grants, id]),
       row.superseded_by
-        ? this.o.pool.query(`select m.*, m.salience eff from am_memories m where m.id = $4 and ${ACCESS}`, [c.tenant, c.user, c.grants, row.superseded_by])
+        ? this.o.pool.query(`select ${COLUMNS}, m.salience eff from am_memories m where m.id = $4 and ${ACCESS}`, [c.tenant, c.user, c.grants, row.superseded_by])
         : Promise.resolve({ rows: [] }),
     ]);
     return {
@@ -379,7 +415,7 @@ export class AuroMem {
             and (e.visibility <> 'private' or e.author = $2) and ${GRANTED}) pending_notes,
          (select count(*)::int from am_laws l where l.tenant = $1 and l.scope = m.scope and l.status = 'ratified') laws
        from am_memories m
-       where m.valid_to is null and ${ACCESS} and ($4::text is null or m.scope = $4 or left(m.scope, length($4) + 1) = $4 || '/')
+       where m.valid_to is null and ${ACCESS} and ($4::text is null or m.scope = $4 or m.scope ^@ ($4 || '/'))
        group by m.scope order by m.scope`,
       [c.tenant, c.user, c.grants, scope ?? null],
     );
@@ -398,7 +434,7 @@ export class AuroMem {
          order by created_at limit $3 for update skip locked) returning id, content, visibility`,
       [c.tenant, scope, batch, c.user],
     );
-    if (claimed.rows.length === 0) return { notes: 0, created: 0, merged: 0 };
+    if (claimed.rows.length === 0) return { notes: 0, created: 0, duplicates: 0 };
     try {
       const context = await this.recall(c, { query: claimed.rows.map((e) => e.content).join('\n').slice(0, 4000), scope, limit: 20 });
       const distilled = await this.o.consolidator.distill({
@@ -406,7 +442,7 @@ export class AuroMem {
         existing: context.memories.map((m) => ({ id: m.id, gist: m.gist })),
       });
       let created = 0;
-      let merged = 0;
+      let duplicates = 0;
       for (const d of distilled) {
         const r = await this.remember(c, {
           scope,
@@ -418,9 +454,9 @@ export class AuroMem {
           sourceEpisodes: claimed.rows.map((e) => e.id),
         });
         if (r.status === 'created') created++;
-        else merged++;
+        else duplicates++;
       }
-      return { notes: claimed.rows.length, created, merged };
+      return { notes: claimed.rows.length, created, duplicates };
     } catch (err) {
       await this.o.pool.query('update am_episodes set consolidated_at = null where id = any($1::uuid[])', [claimed.rows.map((e) => e.id)]);
       throw err;
@@ -498,7 +534,7 @@ export class AuroMem {
       const seen = await this.o.pool.query(`select 1 from am_memories m where m.id = any($4::uuid[]) and ${ACCESS}`, [c.tenant, c.user, c.grants, evidence]);
       if (seen.rowCount !== evidence.length) throw new NotFoundError('some evidence memories do not exist or are out of reach');
     }
-    const vector = await this.embedOne(text);
+    const vector = await this.embedOne(text, 'document');
     const r = await this.o.pool.query(
       `insert into am_laws (tenant, scope, statement, evidence, proposed_by, embedding) values ($1,$2,$3,$4,$5,$6::vector) returning *`,
       [c.tenant, input.scope, text, evidence, c.user, vector],
@@ -524,7 +560,7 @@ export class AuroMem {
     if (input.scope) assertScope(input.scope);
     const r = await this.o.pool.query(
       `select * from am_laws m where m.tenant = $1 and ($2::text is null or m.status = $2)
-         and ($3::text is null or m.scope = $3 or left(m.scope, length($3) + 1) = $3 || '/') order by m.created_at desc limit 100`,
+         and ($3::text is null or m.scope = $3 or m.scope ^@ ($3 || '/')) order by m.created_at desc limit 100`,
       [c.tenant, input.status ?? null, input.scope ?? null],
     );
     return r.rows.map(toLaw).filter((l) => c.grants.some((g) => g === '*' || l.scope === g || l.scope.startsWith(`${g}/`) || g.startsWith(`${l.scope}/`)));

@@ -1,9 +1,17 @@
-/** Any server that speaks the OpenAI `/embeddings` shape (OpenAI, Ollama, vLLM, TEI, LM Studio…). */
 export interface Embedder {
   readonly dim: number;
-  embed(texts: string[]): Promise<number[][]>;
+  /**
+   * Cosine distance above which a neighbour is surely noise. Keep it loose: the distances of right
+   * and wrong answers overlap, so a tight cut hides good answers. The ranking does the real work.
+   */
+  readonly maxDistance?: number;
+  /** Cosine distance under which two stored texts may state the same thing, or a changed version of it. */
+  readonly similarDistance?: number;
+  /** Some models encode questions and stored text differently, so the caller says which it is. */
+  embed(texts: string[], kind?: 'query' | 'document'): Promise<number[][]>;
 }
 
+/** Any server that speaks the OpenAI `/embeddings` shape (OpenAI, Ollama, vLLM, TEI, LM Studio…). */
 export function httpEmbedder(opts: { url: string; model: string; key?: string; dim: number }): Embedder {
   return {
     dim: opts.dim,

@@ -2,3 +2,6 @@ auromem builds on ideas from misMEM (https://github.com/lucasmella-stack/misMEM)
 MIT License, Copyright (c) 2026 Lucas Mella: three memory layers with intentional
 loss, Hebbian reinforcement by real use and salience decay.
 auromem is a separate implementation for teams on Postgres; no misMEM code is copied.
+
+Benchmarks use LongMemEval (https://github.com/xiaowu0162/LongMemEval), MIT License,
+Copyright (c) 2024 Di Wu. The dataset is downloaded, not redistributed here.

@@ -18,6 +18,7 @@ const DIM = 64;
 /** Deterministic bag-of-words embedder: shared words → close vectors. */
 const fakeEmbedder: Embedder = {
   dim: DIM,
+  maxDistance: 0.55,
   async embed(texts) {
     return texts.map((t) => {
       const v = new Array(DIM).fill(0);
@@ -73,7 +74,8 @@ describe.skipIf(!url)('auromem on postgres', () => {
   it('respects grants and private visibility', async () => {
     await mem.remember(ana, { scope: 'sales', gist: 'Quarterly pricing review happens every March' });
     await mem.remember(bob, { scope: 'eng/api', gist: 'Bob private note about flaky integration tests', visibility: 'private' });
-    expect((await mem.recall(bob, { query: 'pricing review March' })).memories).toHaveLength(0);
+    // Bob may get distant neighbours of his own scope, never the sales one.
+    expect((await mem.recall(bob, { query: 'pricing review March' })).memories.filter((m) => m.scope !== 'eng/api')).toEqual([]);
     expect((await mem.recall(eve, { query: 'pricing review March' })).memories).toHaveLength(1);
     expect((await mem.recall(ana, { query: 'flaky integration tests' })).memories).toHaveLength(0);
     expect((await mem.recall(bob, { query: 'flaky integration tests' })).memories).toHaveLength(1);
@@ -93,6 +95,37 @@ describe.skipIf(!url)('auromem on postgres', () => {
     expect(why.replaced.map((m) => m.id)).toEqual([old.id]);
     await mem.restore(ana, old.id);
     expect((await mem.recall(ana, { query: 'production machine', scope: 'eng/ops' })).memories.map((m) => m.id)).toEqual([old.id]);
+  });
+
+  it('never swallows a changed fact: it is stored and the old one is pointed out', async () => {
+    const tuesday = await mem.remember(ana, { scope: 'eng/win', gist: 'The weekly deploy window of the public api is Tuesday' });
+    const gist = 'The weekly deploy window of the public api is Thursday';
+    const thursday = await mem.remember(ana, { scope: 'eng/win', gist });
+    expect(thursday.status).toBe('created');
+    expect(thursday.similar.map((m) => m.id)).toEqual([tuesday.id]);
+    const again = await mem.remember(ana, { scope: 'eng/win', gist, supersedes: [tuesday.id] });
+    expect(again).toMatchObject({ status: 'duplicate', id: thursday.id });
+    const live = await mem.recall(ana, { query: 'deploy window', scope: 'eng/win' });
+    expect(live.memories.map((m) => m.id)).toEqual([thursday.id]);
+  });
+
+  it('does not reveal similar private memories of other people', async () => {
+    await mem.remember(ana, { scope: 'eng/sim', gist: 'The reorganisation of the platform team starts in May', visibility: 'private' });
+    const r = await mem.remember(bob, { scope: 'eng/sim', gist: 'The reorganisation of the platform team starts in June' });
+    expect(r.similar).toEqual([]);
+  });
+
+  it('a rare word outranks common ones in lexical recall', async () => {
+    const scope = 'eng/idf';
+    for (let i = 0; i < 60; i++) await mem.remember(ana, { scope, gist: `What did we decide about the topic number ${i} for the team` });
+    const rare = await mem.remember(ana, { scope, gist: 'Kubernetes was discarded because of its cost' });
+    await pool.query('analyze am_memories');
+    const r = await mem.recall(ana, { query: 'what did we decide about kubernetes for the team', scope, mode: 'lexical' });
+    expect(r.memories[0]?.id).toBe(rare.id);
+  });
+
+  it('treats query punctuation as text, not as search syntax', async () => {
+    for (const query of ["it's | & ! ( :* <-> '", '\\ " \' or -', '']) await expect(mem.recall(ana, { query })).resolves.toBeDefined();
   });
 
   it('redacts before storing', async () => {
@@ -178,5 +211,29 @@ describe.skipIf(!url)('auromem on postgres', () => {
       await expect(mem.proposeLaw(bob, { scope: 'eng', statement: 'A law citing a memory bob cannot see', evidence: [priv.id] })).rejects.toThrow(/out of reach/);
     });
   });
-});
 
+  it('uses the vector index when the caller is scoped, instead of scanning the table', async () => {
+    const other = `t-${randomUUID()}`;
+    await pool.query(
+      `insert into am_memories (tenant, scope, gist, content_hash, embedding)
+       select $1, 'team/p' || (n % 20), 'row ' || n, md5(n::text), (select array_agg(random() - 0.5) from generate_series(1, ${DIM}) where n > 0)::vector
+       from generate_series(1, 5000) n`,
+      [other],
+    );
+    await pool.query('analyze am_memories');
+    const plans: string[] = [];
+    const spy = {
+      query: async (sql: string, params: unknown[]) => {
+        if (sql.includes('am_memories m')) plans.push((await pool.query(`explain ${sql}`, params)).rows.map((r) => r['QUERY PLAN']).join('\n'));
+        return pool.query(sql, params);
+      },
+    } as unknown as pg.Pool;
+    const scoped = new AuroMem({ pool: spy, tsConfig: 'simple', embedder: fakeEmbedder });
+    try {
+      await scoped.recall({ tenant: other, user: 'ana', grants: ['team'] }, { query: 'some question', scope: 'team', mode: 'semantic' });
+      expect(plans.join()).toContain('am_memories_vec');
+    } finally {
+      await pool.query('delete from am_memories where tenant = $1', [other]);
+    }
+  }, 60_000);
+});
