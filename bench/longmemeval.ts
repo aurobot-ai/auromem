@@ -25,7 +25,14 @@ const MODES = ['lexical', 'semantic', 'hybrid'] as const;
 const questions = await loadQuestions();
 const vectorOf = await embeddings(model, questions);
 const pool = openPool(url, WORKERS);
-await migrate(pool, { dim, tsConfig: 'simple' });
+// KEEP=1 reuses the memories of the last run: right for ranking changes, wrong for a new model.
+const keep = Boolean(process.env.KEEP);
+if (!keep) {
+  // Emptied first, so that the migration does not build a vector index only to drop it.
+  const { rows } = await pool.query("select to_regclass('am_memories') is not null as present");
+  if (rows[0].present) await pool.query("delete from am_memories where tenant like 'lme-%'");
+  await migrate(pool, { dim, tsConfig: 'simple' });
+}
 const mem = new AuroMem({ pool, tsConfig: 'simple', embedder: { dim, maxDistance, embed: async (texts) => texts.map((t) => Array.from(vectorOf('query', t))) } });
 
 async function inParallel<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
@@ -39,7 +46,6 @@ async function seed(): Promise<void> {
   // Each question only searches its own few hundred rows, so an exact scan is what Postgres picks:
   // the HNSW index would only slow the load down.
   await pool.query('drop index if exists am_memories_vec');
-  await pool.query("delete from am_memories where tenant like 'lme-%'");
   await inParallel(questions, async (q) => {
     const turns = [...new Map(userTurns(q).map((t) => [`${t.session}\n${t.text}`, t])).values()];
     await pool.query(
@@ -68,8 +74,7 @@ async function evaluate(q: Question, mode: (typeof MODES)[number]): Promise<Scor
 const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
 const pct = (xs: number[]) => (mean(xs) * 100).toFixed(1);
 
-const seeded = await pool.query("select 1 from am_memories where tenant like 'lme-%' limit 1");
-if (!seeded.rowCount || !process.env.KEEP) await seed();
+if (!keep) await seed();
 
 console.log(`LongMemEval-S, ${questions.length} questions, ${model}\n`);
 console.log('| mode | recall_any@5 | recall_all@5 | recall_any@10 | recall_all@10 | MRR |\n|---|---|---|---|---|---|');

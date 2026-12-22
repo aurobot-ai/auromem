@@ -16,6 +16,11 @@ import type { Caller, Hit, Law, Memory, MemoryKind, Visibility } from './domain/
  * other than most paraphrases, so distance cannot tell a repeated idea from a changed one.
  */
 const SIMILAR_DISTANCE = 0.2;
+/**
+ * Share of words in common that also makes two memories similar. A changed fact keeps most of its
+ * sentence, and this tells it apart better than distance does. It works without embeddings too.
+ */
+const SIMILAR_OVERLAP = 0.35;
 const SIMILAR_MAX = 3;
 const CANDIDATES = 40;
 /** Used when the embedder does not bring its own `maxDistance`. */
@@ -45,6 +50,8 @@ export interface RecallInput {
   /** Context budget in tokens; hits are packed until it is spent. */
   budgetTokens?: number;
   limit?: number;
+  /** Only memories with one of these visibilities. */
+  visibility?: Visibility[];
   /** Which signals to use. `hybrid` (default) is the right one outside of experiments. */
   mode?: 'hybrid' | 'lexical' | 'semantic';
 }
@@ -62,7 +69,10 @@ export interface RememberInput {
 export interface SimilarMemory {
   id: string;
   gist: string;
-  distance: number;
+  /** Cosine distance, null without embeddings. */
+  distance: number | null;
+  /** Share of words in common, 0 to 1. */
+  overlap: number;
 }
 
 export interface RememberResult {
@@ -96,12 +106,8 @@ const ACCESS = `m.tenant = $1 and (m.visibility = 'tenant' or ${GRANTED}) and (m
 /** Write filter: a grant on the row's own scope is always required, whatever its visibility. */
 const WRITE_ACCESS = `m.tenant = $1 and ${GRANTED} and (m.visibility <> 'private' or m.author = $2)`;
 
-const VISIBILITY_RANK: Record<Visibility, number> = { private: 0, scope: 1, tenant: 2 };
-
-/** A memory distilled from several notes is as restricted as the most restricted of them. */
-function narrowest(values: Visibility[]): Visibility {
-  return values.reduce<Visibility>((acc, v) => (VISIBILITY_RANK[v] < VISIBILITY_RANK[acc] ? v : acc), 'tenant');
-}
+/** From the widest audience to the narrowest. */
+const VISIBILITIES: Visibility[] = ['tenant', 'scope', 'private'];
 
 const MAX_SUBJECTS = 6;
 
@@ -116,7 +122,25 @@ function hashGist(gist: string): string {
 
 /** Only letters and digits reach the text search parser, so user text is never tsquery syntax. */
 function words(text: string): string {
-  return (text.match(/[\p{L}\p{N}]{2,}/gu) ?? []).slice(0, 48).join(' ');
+  return (text.match(/[\p{L}\p{N}]{2,}|\p{N}/gu) ?? []).slice(0, 48).join(' ');
+}
+
+/**
+ * CTEs with the words of a text (`terms`, with their BM25 weight) and the query that picks
+ * candidates by its rarer words (`selective`).
+ */
+function termsOf(ts: string, param: string): string {
+  return `freqs as (
+        select f.lexeme, f.freq from pg_stats s,
+          unnest(s.most_common_elems::text::text[], s.most_common_elem_freqs) f(lexeme, freq)
+        where s.schemaname = any(current_schemas(false)) and s.tablename = 'am_memories' and s.attname = 'tsv' and f.lexeme is not null),
+      terms as materialized (
+        select l lexeme, quote_literal(l)::tsquery q, coalesce(freqs.freq, 0) freq,
+          ln(1 + (1 - coalesce(freqs.freq, 0) + 0.0005) / (coalesce(freqs.freq, 0) + 0.0005)) idf,
+          row_number() over (order by coalesce(freqs.freq, 0), l) rarity
+        from unnest(tsvector_to_array(to_tsvector('${ts}', ${param}))) l left join freqs on freqs.lexeme = l),
+      selective as materialized (
+        select string_agg(quote_literal(lexeme), ' | ')::tsquery q from terms where freq <= ${COMMON_WORD} or rarity <= ${MIN_SELECTIVE})`;
 }
 
 function toMemory(r: Record<string, unknown>): Memory {
@@ -215,11 +239,24 @@ export class AuroMem {
         return { status: 'duplicate', id: existing.id, redacted, similar: [] };
       }
       const similar = await client.query<SimilarMemory>(
-        `select m.id, m.gist, (m.embedding <=> $5::vector)::float8 distance from am_memories m
-         where $5::text is not null and m.scope = $4 and m.valid_to is null and m.embedding <=> $5::vector < $6
-           and not (m.id = any($7::uuid[])) and ${ACCESS}
-         order by m.embedding <=> $5::vector limit ${SIMILAR_MAX}`,
-        [c.tenant, c.user, c.grants, input.scope, vector, this.o.embedder?.similarDistance ?? SIMILAR_DISTANCE, supersedes],
+        `with ${termsOf(this.o.tsConfig, '$8')},
+         reachable as not materialized (
+           select m.* from am_memories m where m.scope = $4 and m.valid_to is null and not (m.id = any($7::uuid[])) and ${ACCESS}),
+         near as (
+           -- The cut goes outside: inside, the index keeps scanning when nothing is close enough.
+           select id from (
+             select id, embedding <=> $5::vector dist from reachable where $5::text is not null and embedding is not null
+             order by embedding <=> $5::vector limit ${SIMILAR_MAX}) s
+           where dist < $6),
+         shared as (
+           select r.id, n::float8 / (length(r.tsv) + (select count(*) from terms) - n) overlap
+           from reachable r cross join lateral (select count(*) n from terms t where r.tsv @@ t.q) c
+           where r.tsv @@ (select q from selective))
+         select m.id, m.gist, (m.embedding <=> $5::vector)::float8 distance, coalesce(s.overlap, 0) overlap
+         from am_memories m left join shared s on s.id = m.id
+         where m.id in (select id from near union select id from shared where overlap >= ${SIMILAR_OVERLAP})
+         order by overlap desc, distance limit ${SIMILAR_MAX}`,
+        [c.tenant, c.user, c.grants, input.scope, vector, this.o.embedder?.similarDistance ?? SIMILAR_DISTANCE, supersedes, words(gist)],
       );
       const ins = await client.query<{ id: string }>(
         `insert into am_memories (tenant, scope, kind, gist, subjects, visibility, author, content_hash, embedding, source_episodes)
@@ -264,19 +301,10 @@ export class AuroMem {
       and ($6::text is null or m.scope = $6 or m.scope ^@ ($6 || '/'))
       and m.valid_from <= coalesce($7::timestamptz, now())
       and (m.valid_to is null or m.valid_to > coalesce($7::timestamptz, now()))
-      and ($8::text[] is null or m.subjects && $8::text[])`;
+      and ($8::text[] is null or m.subjects && $8::text[])
+      and ($9::text[] is null or m.visibility = any($9::text[]))`;
     const sql = `
-      with freqs as (
-        select f.lexeme, f.freq from pg_stats s,
-          unnest(s.most_common_elems::text::text[], s.most_common_elem_freqs) f(lexeme, freq)
-        where s.schemaname = any(current_schemas(false)) and s.tablename = 'am_memories' and s.attname = 'tsv' and f.lexeme is not null),
-      terms as materialized (
-        select l lexeme, quote_literal(l)::tsquery q, coalesce(freqs.freq, 0) freq,
-          ln(1 + (1 - coalesce(freqs.freq, 0) + 0.0005) / (coalesce(freqs.freq, 0) + 0.0005)) idf,
-          row_number() over (order by coalesce(freqs.freq, 0), l) rarity
-        from unnest(tsvector_to_array(to_tsvector('${ts}', $4))) l left join freqs on freqs.lexeme = l),
-      selective as materialized (
-        select string_agg(quote_literal(lexeme), ' | ')::tsquery q from terms where freq <= ${COMMON_WORD} or rarity <= ${MIN_SELECTIVE}),
+      with ${termsOf(ts, '$4')},
       found as materialized (
         select m.id, m.tsv, length(m.tsv) len from am_memories m where m.tsv @@ (select q from selective) and ${filter}),
       lex as (
@@ -290,10 +318,10 @@ export class AuroMem {
           where $5::text is not null and m.embedding is not null and ${filter}
           order by m.embedding <=> $5::vector limit ${CANDIDATES}) s
         where dist < ${maxDistance})
-      select ${COLUMNS}, ${EFF_SALIENCE} eff, lex.r lex_rank, vec.r vec_rank
+      select ${COLUMNS}, ${EFF_SALIENCE} eff, lex.r::int lex_rank, vec.r::int vec_rank
       from am_memories m left join lex on lex.id = m.id left join vec on vec.id = m.id
       where m.id in (select id from lex union select id from vec)`;
-    const params = [c.tenant, c.user, c.grants, q, vector, input.scope ?? null, input.asOf ?? null, input.subjects?.length ? input.subjects : null];
+    const params = [c.tenant, c.user, c.grants, q, vector, input.scope ?? null, input.asOf ?? null, input.subjects?.length ? input.subjects : null, input.visibility ?? null];
     // A law of an ancestor scope also governs its descendants (`eng` rules `eng/api`).
     const lawsSql = `
       select m.id, m.scope, m.statement, m.evidence, m.proposed_by, m.created_at, m.decided_at, 1.0 eff,
@@ -308,7 +336,7 @@ export class AuroMem {
     const lawParams = [c.tenant, c.grants, q.replaceAll(' ', ' or '), vector, input.scope ?? null, input.asOf ?? null];
     const [mem, laws] = await Promise.all([this.o.pool.query(sql, params), this.o.pool.query(lawsSql, lawParams)]);
 
-    const score = (r: Record<string, unknown>) => rrfScore([(r.lex_rank as number | null) ?? null, (r.vec_rank as number | null) ?? null], Number(r.eff));
+    const score = (r: Record<string, unknown>) => rrfScore((r.lex_rank as number | null) ?? null, (r.vec_rank as number | null) ?? null, Number(r.eff));
     const hits = (rows: Record<string, unknown>[], layer: Hit['layer']): Hit[] =>
       rows
         .map((r) => {
@@ -422,43 +450,66 @@ export class AuroMem {
     return r.rows.map((x) => ({ scope: x.scope, memories: x.memories, laws: x.laws, pendingNotes: x.pending_notes, subjects: x.subjects ?? [], lastAt: x.last_at.toISOString() }));
   }
 
-  /** Turns pending notes of a scope into memories with the configured model. */
+  /**
+   * Turns pending notes of a scope into memories with the configured model. Each audience goes in
+   * its own batch: mixed, a private note would either leak into a shared memory or hide it.
+   */
   async consolidate(c: Caller, scope: string, batch = 40) {
     assertAccess(scope, c.grants);
     if (!this.o.consolidator) throw new Error('no consolidation model configured (AUROMEM_LLM_URL)');
+    const total = { notes: 0, created: 0, duplicates: 0 };
+    for (const visibility of VISIBILITIES) {
+      const r = await this.consolidateAudience(c, this.o.consolidator, scope, visibility, batch);
+      total.notes += r.notes;
+      total.created += r.created;
+      total.duplicates += r.duplicates;
+    }
+    return total;
+  }
+
+  private async consolidateAudience(c: Caller, consolidator: Consolidator, scope: string, visibility: Visibility, batch: number) {
+    const result = { notes: 0, created: 0, duplicates: 0 };
     // Only notes the caller may read: someone else's private note never reaches the model.
-    const claimed = await this.o.pool.query<{ id: string; content: string; visibility: Visibility }>(
+    const claimed = await this.o.pool.query<{ id: string; content: string }>(
       `update am_episodes set consolidated_at = now() where id in (
          select id from am_episodes where tenant = $1 and scope = $2 and consolidated_at is null
-           and (visibility <> 'private' or author = $4)
-         order by created_at limit $3 for update skip locked) returning id, content, visibility`,
-      [c.tenant, scope, batch, c.user],
+           and visibility = $5 and (visibility <> 'private' or author = $4)
+         order by created_at limit $3 for update skip locked) returning id, content`,
+      [c.tenant, scope, batch, c.user, visibility],
     );
-    if (claimed.rows.length === 0) return { notes: 0, created: 0, duplicates: 0 };
+    const notes = claimed.rows;
+    if (notes.length === 0) return result;
     try {
-      const context = await this.recall(c, { query: claimed.rows.map((e) => e.content).join('\n').slice(0, 4000), scope, limit: 20 });
-      const distilled = await this.o.consolidator.distill({
-        episodes: claimed.rows.map((e) => ({ id: e.id, content: e.content })),
+      // The model can copy anything it reads into what it writes, so it only reads memories that
+      // everyone who will see the result can see already.
+      const context = await this.recall(c, {
+        query: notes.map((e) => e.content).join('\n').slice(0, 4000),
+        scope,
+        limit: 20,
+        visibility: VISIBILITIES.slice(0, VISIBILITIES.indexOf(visibility) + 1),
+      });
+      const distilled = await consolidator.distill({
+        episodes: notes,
         existing: context.memories.map((m) => ({ id: m.id, gist: m.gist })),
       });
-      let created = 0;
-      let duplicates = 0;
+      // Closing a memory with a wider audience would take it away from people who cannot see the new one.
+      const replaceable = new Set(context.memories.filter((m) => m.visibility === visibility).map((m) => m.id));
       for (const d of distilled) {
         const r = await this.remember(c, {
           scope,
           gist: d.gist,
           kind: d.kind,
           subjects: d.subjects,
-          visibility: narrowest(claimed.rows.map((e) => e.visibility)),
-          supersedes: d.supersedes,
-          sourceEpisodes: claimed.rows.map((e) => e.id),
+          visibility,
+          supersedes: d.supersedes.filter((id) => replaceable.has(id)),
+          sourceEpisodes: d.notes?.length ? d.notes : notes.map((e) => e.id),
         });
-        if (r.status === 'created') created++;
-        else duplicates++;
+        if (r.status === 'created') result.created++;
+        else result.duplicates++;
       }
-      return { notes: claimed.rows.length, created, duplicates };
+      return { ...result, notes: notes.length };
     } catch (err) {
-      await this.o.pool.query('update am_episodes set consolidated_at = null where id = any($1::uuid[])', [claimed.rows.map((e) => e.id)]);
+      await this.o.pool.query('update am_episodes set consolidated_at = null where id = any($1::uuid[])', [notes.map((e) => e.id)]);
       throw err;
     }
   }

@@ -25,10 +25,10 @@ describe('salience', () => {
 
 describe('rrf', () => {
   it('appearing in both lists beats being first in one', () => {
-    expect(rrfScore([2, 2], 0)).toBeGreaterThan(rrfScore([1, null], 1));
+    expect(rrfScore(2, 2, 0)).toBeGreaterThan(rrfScore(null, 1, 1));
   });
   it('salience never reorders two consecutive ranks of one list', () => {
-    expect(rrfScore([1, null], 0)).toBeGreaterThan(rrfScore([2, null], 1));
+    expect(rrfScore(1, null, 0)).toBeGreaterThan(rrfScore(2, null, 1));
     expect(1 / (RRF_K + 1)).toBeGreaterThan(0);
   });
 });
@@ -78,9 +78,10 @@ describe('budget', () => {
 describe('consolidator output', () => {
   it('drops invalid items and ids the model invented', () => {
     const out = parseDistilled(
-      JSON.stringify({ memories: [{ gist: 'Deploys go through the merge queue', kind: 'weird', subjects: ['CI'], supersedes: ['known', 'invented'] }, { gist: 'x' }] }),
+      JSON.stringify({ memories: [{ gist: 'Deploys go through the merge queue', kind: 'weird', subjects: ['CI'], supersedes: ['known', 'invented'], notes: ['n1', 'invented'] }, { gist: 'x' }] }),
       new Set(['known']),
+      new Set(['n1']),
     );
-    expect(out).toEqual([{ gist: 'Deploys go through the merge queue', kind: 'fact', subjects: ['ci'], supersedes: ['known'] }]);
+    expect(out).toEqual([{ gist: 'Deploys go through the merge queue', kind: 'fact', subjects: ['ci'], supersedes: ['known'], notes: ['n1'] }]);
   });
 });

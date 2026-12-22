@@ -4,11 +4,13 @@
  * Each run uses a fresh tenant, so it never touches other data.
  */
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Consolidator } from '../src/adapters/consolidator.js';
 import type { Embedder } from '../src/adapters/embedder.js';
 import { AuroMem } from '../src/core.js';
+import { rrfScore } from '../src/domain/rrf.js';
 import type { Caller } from '../src/domain/types.js';
 import { migrate } from '../src/store/migrate.js';
 
@@ -124,8 +126,36 @@ describe.skipIf(!url)('auromem on postgres', () => {
     expect(r.memories[0]?.id).toBe(rare.id);
   });
 
+  it('a popular memory does not outrank a more relevant one', async () => {
+    const scope = 'eng/pop';
+    const relevant = await mem.remember(ana, { scope, gist: 'Backups of the billing database run at midnight' });
+    const popular = await mem.remember(ana, { scope, gist: 'Backups of the photo archive are kept by the design team in a drawer' });
+    await pool.query('update am_memories set salience = case when id = $1 then 1 else 0 end where id = any($2::uuid[])', [popular.id, [popular.id, relevant.id]]);
+    const r = await mem.recall(ana, { query: 'when do backups of the billing database run', scope });
+    expect(r.memories.map((m) => m.id)).toEqual([relevant.id, popular.id]);
+    // The driver returns bigint as text, and adding text to a number concatenates.
+    expect(r.memories[0]!.score).toBeCloseTo(rrfScore(1, 1, 0), 4);
+  });
+
   it('treats query punctuation as text, not as search syntax', async () => {
     for (const query of ["it's | & ! ( :* <-> '", '\\ " \' or -', '']) await expect(mem.recall(ana, { query })).resolves.toBeDefined();
+  });
+
+  it('finds codes, versions and file names by their words', async () => {
+    const scope = 'eng/codes';
+    const m = await mem.remember(ana, { scope, gist: 'Error E-417 is raised in src/pump.ts since v2.41.0' });
+    for (const query of ['E-417', 'pump.ts', '2.41']) {
+      expect((await mem.recall(ana, { query, scope, mode: 'lexical' })).memories.map((x) => x.id), query).toEqual([m.id]);
+    }
+  });
+
+  it('notices a changed fact without embeddings', async () => {
+    const words = new AuroMem({ pool, tsConfig: 'simple' });
+    const old = await words.remember(ana, { scope: 'eng/nov', gist: 'The support phone opens at 8 every weekday' });
+    const r = await words.remember(ana, { scope: 'eng/nov', gist: 'The support phone opens at 10 every weekday' });
+    expect(r.similar).toMatchObject([{ id: old.id, distance: null }]);
+    const other = await words.remember(ana, { scope: 'eng/nov', gist: 'The warehouse is in Porto and closes in August' });
+    expect(other.similar).toEqual([]);
   });
 
   it('redacts before storing', async () => {
@@ -190,6 +220,33 @@ describe.skipIf(!url)('auromem on postgres', () => {
       expect((await mem.recall(bob, { query: 'staging password rotates', scope: 'eng/priv' })).memories).toHaveLength(1);
     });
 
+    it('consolidation does not show the model memories its readers cannot see, nor closes them', async () => {
+      const scope = 'eng/mix';
+      const secret = await mem.remember(ana, { scope, gist: 'The platform budget will be cut to 90 thousand', visibility: 'private' });
+      const shared = await mem.remember(ana, { scope, gist: 'The platform budget is reviewed in May' });
+      const seen: Record<string, string[]> = {};
+      const nosy = new AuroMem({
+        pool,
+        tsConfig: 'simple',
+        embedder: fakeEmbedder,
+        // Does the worst a model can do: copies all it reads and closes everything.
+        consolidator: {
+          async distill({ episodes, existing }) {
+            seen[episodes.map((e) => e.content).join()] = existing.map((e) => e.id).sort();
+            return [{ gist: `Copied: ${[...episodes.map((e) => e.content), ...existing.map((e) => e.gist)].join(' / ')}`, kind: 'fact', subjects: [], supersedes: existing.map((e) => e.id) }];
+          },
+        },
+      });
+      await nosy.capture(ana, { scope, content: 'platform budget for everyone', visibility: 'tenant' });
+      await nosy.capture(ana, { scope, content: 'platform budget only for me', visibility: 'private' });
+      expect(await nosy.consolidate(ana, scope)).toEqual({ notes: 2, created: 2, duplicates: 0 });
+      expect(seen['platform budget for everyone']).toEqual([]);
+      expect(seen['platform budget only for me']).toEqual(expect.arrayContaining([secret.id, shared.id]));
+      const bobSees = (await mem.recall(bob, { query: 'platform budget', scope })).memories;
+      expect(bobSees.map((m) => m.gist).join()).not.toContain('90 thousand');
+      expect(bobSees.map((m) => m.id)).toContain(shared.id);
+    });
+
     it('a duplicate of someone else\'s private memory is a new memory, not a leak', async () => {
       const mine = await mem.remember(ana, { scope: 'eng/dup', gist: 'Ana private thought about the roadmap', visibility: 'private' });
       const his = await mem.remember(bob, { scope: 'eng/dup', gist: 'Ana private thought about the roadmap' });
@@ -236,4 +293,23 @@ describe.skipIf(!url)('auromem on postgres', () => {
       await pool.query('delete from am_memories where tenant = $1', [other]);
     }
   }, 60_000);
+
+  it('upgrades a 0.2.0 database without losing anything', async () => {
+    const schema = `old_${randomUUID().slice(0, 8)}`;
+    await pool.query(`create schema ${schema}`);
+    const old = new pg.Pool({ connectionString: url, options: `-c search_path=${schema},public` });
+    try {
+      const init = await readFile(new URL('../migrations/001_init.sql', import.meta.url), 'utf8');
+      await old.query(init.replaceAll('{{DIM}}', String(DIM)).replaceAll('{{TS}}', 'simple'));
+      await old.query("insert into am_meta values ('dim', $1), ('ts', 'simple')", [String(DIM)]);
+      await old.query("insert into am_memories (tenant, scope, gist, content_hash) values ($1, 'eng', 'Error E-417 is a hot motor', 'x')", [tenant]);
+      await migrate(old, { dim: DIM, tsConfig: 'simple' });
+      await migrate(old, { dim: DIM, tsConfig: 'simple' });
+      const r = await new AuroMem({ pool: old, tsConfig: 'simple' }).recall(ana, { query: 'E-417' });
+      expect(r.memories.map((m) => m.gist)).toEqual(['Error E-417 is a hot motor']);
+    } finally {
+      await old.end();
+      await pool.query(`drop schema ${schema} cascade`);
+    }
+  });
 });

@@ -28,3 +28,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - uses: actions/cache@v4
+        with:
+          path: .cache/models
+          key: models-${{ hashFiles('src/adapters/localEmbedder.ts') }}
+      - run: PGPASSWORD=changeme createdb -h localhost -U auromem company
+      - run: pnpm eval --words --verbose
+        env: { AUROMEM_BENCH_DATABASE_URL: "postgres://auromem:changeme@localhost:5432/company" }
+      - run: pnpm eval --verbose
+        env: { AUROMEM_BENCH_DATABASE_URL: "postgres://auromem:changeme@localhost:5432/company" }

@@ -21,6 +21,7 @@ const DIM = 384;
 const CHUNK = 1000;
 const WARMUP = 50;
 const QUERIES = 300;
+const WRITES = 200;
 
 /** Seeded generator, so every run builds the same corpus and asks the same questions. */
 let state = 42;
@@ -73,6 +74,16 @@ try {
     const p = (x: number) => `${times[Math.floor(times.length * x)]!.toFixed(1)} ms`;
     console.log(`| ${mode} | ${p(0.5)} | ${p(0.95)} | ${p(0.99)} |`);
   }
+  // Writing compares the new memory with its scope, so its cost grows with the scope and not with the total.
+  const writes: number[] = [];
+  for (let i = 0; i < WARMUP + WRITES; i++) {
+    const gist = text(20);
+    const t0 = performance.now();
+    await mem.remember({ tenant, user: 'bench', grants: ['*'] }, { scope: `team/p${i % 20}`, gist });
+    if (i >= WARMUP) writes.push(performance.now() - t0);
+  }
+  writes.sort((a, b) => a - b);
+  console.log(`| write (\`remember\`) | ${[0.5, 0.95, 0.99].map((p) => `${writes[Math.floor(writes.length * p)]!.toFixed(1)} ms`).join(' | ')} |`);
 } finally {
   await pool.end();
 }

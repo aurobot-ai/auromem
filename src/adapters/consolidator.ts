@@ -6,6 +6,8 @@ export interface DistilledMemory {
   subjects: string[];
   /** Ids of existing memories this one replaces (the fact changed). */
   supersedes: string[];
+  /** Ids of the notes it comes from. Without them, the whole batch counts as the source. */
+  notes?: string[];
 }
 
 export interface Consolidator {
@@ -13,11 +15,12 @@ export interface Consolidator {
 }
 
 const SYSTEM = `You distill raw notes from a team into durable memories.
-Return JSON: {"memories":[{"gist":string,"kind":"fact"|"decision"|"lesson"|"procedure","subjects":string[],"supersedes":string[]}]}
+Return JSON: {"memories":[{"gist":string,"kind":"fact"|"decision"|"lesson"|"procedure","subjects":string[],"supersedes":string[],"notes":string[]}]}
 Rules:
 - One idea per memory, a self-contained sentence a newcomer understands. Keep the "why" of decisions.
 - Skip chit-chat, transient status and anything personal. Never include names, emails or phones of customers.
 - If a note changes an existing memory, put that memory's id in "supersedes". Do not repeat existing memories.
+- "notes": ids of the notes each memory comes from.
 - subjects: 1-4 short lowercase topic tags.`;
 
 /** Any OpenAI-compatible chat endpoint (OpenAI, DeepSeek, OpenRouter, Ollama, vLLM…). */
@@ -41,7 +44,7 @@ export function httpConsolidator(opts: { url: string; model: string; key?: strin
       });
       if (!res.ok) throw new Error(`consolidation model answered ${res.status}`);
       const body = (await res.json()) as { choices: { message: { content: string } }[] };
-      return parseDistilled(body.choices[0]?.message.content ?? '{}', new Set(existing.map((e) => e.id)));
+      return parseDistilled(body.choices[0]?.message.content ?? '{}', new Set(existing.map((e) => e.id)), new Set(episodes.map((e) => e.id)));
     },
   };
 }
@@ -49,7 +52,7 @@ export function httpConsolidator(opts: { url: string; model: string; key?: strin
 const KINDS = new Set(['fact', 'decision', 'lesson', 'procedure']);
 
 /** Trusts nothing from the model: unknown kinds fall back to fact, unknown ids are dropped. */
-export function parseDistilled(raw: string, knownIds: Set<string>): DistilledMemory[] {
+export function parseDistilled(raw: string, knownIds: Set<string>, knownNotes: Set<string> = new Set()): DistilledMemory[] {
   const parsed = JSON.parse(raw) as { memories?: unknown };
   if (!Array.isArray(parsed.memories)) return [];
   return parsed.memories.flatMap((m: Record<string, unknown>) => {
@@ -60,6 +63,7 @@ export function parseDistilled(raw: string, knownIds: Set<string>): DistilledMem
         kind: (KINDS.has(m.kind as string) ? m.kind : 'fact') as MemoryKind,
         subjects: Array.isArray(m.subjects) ? m.subjects.filter((s): s is string => typeof s === 'string').map((s) => s.toLowerCase().slice(0, 40)).slice(0, 4) : [],
         supersedes: Array.isArray(m.supersedes) ? m.supersedes.filter((s): s is string => typeof s === 'string' && knownIds.has(s)) : [],
+        notes: Array.isArray(m.notes) ? m.notes.filter((s): s is string => typeof s === 'string' && knownNotes.has(s)) : [],
       },
     ];
   });

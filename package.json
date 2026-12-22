@@ -1,7 +1,7 @@
 {
   "name": "auromem",
-  "version": "0.2.0",
-  "description": "Shared memory for a team's LLM agents on Postgres: hybrid recall, facts with history, provenance, permissions and redaction. MCP server.",
+  "version": "0.3.0",
+  "description": "A company's shared memory for its AI agents, on Postgres: each team sees what it should, facts keep their history, and every claim is measured. MCP server.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -24,6 +24,7 @@
     "dev": "tsx src/cli.ts",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.dev.json",
+    "eval": "tsx bench/company/run.ts",
     "bench:latency": "tsx bench/latency.ts",
     "bench:longmemeval": "tsx bench/longmemeval.ts"
   },
