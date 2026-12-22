@@ -1,10 +1,11 @@
 import { userInfo } from 'node:os';
-import pg from 'pg';
 import { httpConsolidator } from './adapters/consolidator.js';
-import { httpEmbedder } from './adapters/embedder.js';
+import { type Embedder, httpEmbedder } from './adapters/embedder.js';
+import { DEFAULT_LOCAL_MODEL, localEmbedder, localModel } from './adapters/localEmbedder.js';
 import { AuroMem } from './core.js';
 import type { Caller } from './domain/types.js';
 import { storedTsConfig } from './store/migrate.js';
+import { openPool } from './store/pool.js';
 
 export interface Config {
   databaseUrl: string;
@@ -18,22 +19,30 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!databaseUrl) throw new Error('set AUROMEM_DATABASE_URL (a Postgres with pgvector)');
   return {
     databaseUrl,
-    dim: Number(env.AUROMEM_EMBED_DIM ?? 1024),
+    dim: Number(env.AUROMEM_EMBED_DIM ?? (isLocal(env) ? localModel(env.AUROMEM_EMBED_MODEL ?? DEFAULT_LOCAL_MODEL).dim : 1536)),
     tsConfig: env.AUROMEM_TS_CONFIG ?? 'simple',
     caller: {
       tenant: env.AUROMEM_TENANT ?? 'default',
-      user: env.AUROMEM_USER ?? userInfo().username,
+      user: env.AUROMEM_USER || userInfo().username,
       grants: (env.AUROMEM_GRANTS ?? '*').split(',').map((g) => g.trim()).filter(Boolean),
     },
   };
 }
 
+/** `AUROMEM_EMBED_URL=local` runs the model in this process instead of calling a server. */
+function isLocal(env: NodeJS.ProcessEnv): boolean {
+  return env.AUROMEM_EMBED_URL === 'local';
+}
+
+function readEmbedder(env: NodeJS.ProcessEnv, dim: number): Embedder | undefined {
+  if (!env.AUROMEM_EMBED_URL) return undefined;
+  if (isLocal(env)) return localEmbedder(env.AUROMEM_EMBED_MODEL);
+  return httpEmbedder({ url: env.AUROMEM_EMBED_URL, model: env.AUROMEM_EMBED_MODEL ?? 'text-embedding-3-small', key: env.AUROMEM_EMBED_KEY, dim });
+}
+
 export async function openMemory(cfg: Config, env: NodeJS.ProcessEnv = process.env) {
-  // Filtered vector search keeps walking the HNSW graph until it has enough rows (pgvector >= 0.8).
-  const pool = new pg.Pool({ connectionString: cfg.databaseUrl, max: 8, options: '-c hnsw.iterative_scan=relaxed_order' });
-  const embedder = env.AUROMEM_EMBED_URL
-    ? httpEmbedder({ url: env.AUROMEM_EMBED_URL, model: env.AUROMEM_EMBED_MODEL ?? 'text-embedding-3-small', key: env.AUROMEM_EMBED_KEY, dim: cfg.dim })
-    : undefined;
+  const pool = openPool(cfg.databaseUrl);
+  const embedder = readEmbedder(env, cfg.dim);
   const consolidator = env.AUROMEM_LLM_URL
     ? httpConsolidator({ url: env.AUROMEM_LLM_URL, model: env.AUROMEM_LLM_MODEL ?? 'gpt-4o-mini', key: env.AUROMEM_LLM_KEY })
     : undefined;

@@ -1,7 +1,7 @@
 {
   "name": "auromem",
-  "version": "0.1.0",
-  "description": "Team memory for LLM agents on Postgres: hybrid recall in one query, bitemporal facts, provenance, ratified laws and PII redaction. MCP server.",
+  "version": "0.2.0",
+  "description": "Shared memory for a team's LLM agents on Postgres: hybrid recall, facts with history, provenance, permissions and redaction. MCP server.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -23,8 +23,9 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/cli.ts",
     "test": "vitest run",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "bench": "tsx bench/recall.ts"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.dev.json",
+    "bench:latency": "tsx bench/latency.ts",
+    "bench:longmemeval": "tsx bench/longmemeval.ts"
   },
   "keywords": [
     "mcp",
@@ -41,6 +42,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.16",
@@ -52,5 +54,15 @@
     "type": "git",
     "url": "git+https://github.com/aurobot-ai/auromem.git"
   },
-  "author": "Auro (https://aurobot.ai) and Lucas Mella"
+  "author": "Auro (https://aurobot.ai) and Lucas Mella",
+  "peerDependencies": {
+    "@huggingface/transformers": "^4.3.2"
+  },
+  "peerDependenciesMeta": {
+    "@huggingface/transformers": {
+      "optional": true
+    }
+  },
+  "homepage": "https://github.com/aurobot-ai/auromem#readme",
+  "bugs": "https://github.com/aurobot-ai/auromem/issues"
 }

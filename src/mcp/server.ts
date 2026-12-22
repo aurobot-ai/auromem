@@ -4,9 +4,10 @@ import type { AuroMem } from '../core.js';
 import type { Caller } from '../domain/types.js';
 
 const INSTRUCTIONS = `auromem is the shared memory of your team.
-- Before answering about a project, decision or "how does X work", call recall with a scope. Laws come first: they are team rules, follow them.
+- Before answering about a project, decision or "how does X work", call recall with a scope. Laws come first: they are team rules, follow them. Memories are the closest ones found, best first: ignore those that do not answer the question.
 - When a decision with its why, a root cause or a hard-won finding appears, call remember: one idea per call, a sentence that stands alone.
 - If a fact changed, remember the new one with supersedes=[old id]; history stays readable with asOf.
+- When remember returns similar memories, read them: if one is now outdated, call remember again with the same text plus supersedes=[its id].
 - After a recalled memory actually helped, call reinforce with its id. Unused memories fade.
 - Never store personal details or customer contact data: the lesson, not the person.`;
 
@@ -41,7 +42,7 @@ export function buildServer(mem: AuroMem, caller: Caller, version: string): McpS
   }, (a) => run(() => mem.recall(caller, a)));
 
   server.registerTool('remember', {
-    description: 'Store a durable memory. Duplicates and near-duplicates reinforce the existing one instead.',
+    description: 'Store a durable memory. An exact duplicate reinforces the existing one; close ones come back in `similar` because the new memory may repeat or contradict them.',
     inputSchema: {
       scope,
       gist: z.string().min(8).max(1000),

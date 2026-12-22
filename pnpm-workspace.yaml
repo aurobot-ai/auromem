@@ -1,2 +1,5 @@
 allowBuilds:
   esbuild: true # native binary needed by vitest and tsx
+  onnxruntime-node: false # its script only downloads CUDA; the CPU runtime ships in the package
+  protobufjs: false # its script only prints a version notice
+  sharp: false # image support of transformers.js, unused here
