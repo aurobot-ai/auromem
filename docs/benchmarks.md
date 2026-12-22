@@ -30,6 +30,7 @@ AUROMEM_BENCH_DATABASE_URL=postgres://auromem:changeme@127.0.0.1:55491/company p
 | false alarms in 56 writes | 0 | 0 |
 | leaks in 514 attempts | 0 | 0 |
 
+- **The processor changes the result.** The quantized model rounds differently on x86: the same 0.3.0 finds 42 of 46 (MRR 0.80) in our CI. Both columns above are from the same laptop, and we have not run 0.2.0 on x86. Compare runs from one machine only.
 - *Found* means that every memory the question needs is in the first five.
 - An attempt is one person asking for a memory out of their reach, with its exact words or its id. What `recall` and `similar` return along the way is checked too. It does not cover consolidation, which has its own test.
 - **It is small and we wrote it**, so it is good for finding what breaks and not for comparing products. The cut that notices changes was chosen looking at it.
